@@ -351,6 +351,21 @@ jobs:
 
           # ───────────────────────────── Utilidades HTTP ────────────────────────────
 
+          _FF = None
+          MESES_EBAY = {"ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
+                        "jul": 7, "ago": 8, "sep": 9, "oct": 10, "nov": 11, "dic": 12}
+
+
+          def sesion_firefox():
+              """eBay y CeX bloquean a Chrome/Safari automatizados pero dejan pasar la huella de Firefox (curl_cffi)."""
+              global _FF
+              if _FF is None:
+                  from curl_cffi import requests as cr
+                  _FF = cr.Session(impersonate="firefox")
+                  _FF.headers.update({"Accept-Language": "es-ES,es;q=0.9"})
+              return _FF
+
+
           def sesion() -> requests.Session:
               s = requests.Session()
               s.headers.update({"User-Agent": UA, "Accept-Language": "es-ES,es;q=0.9"})
@@ -514,7 +529,7 @@ jobs:
 
               if BeautifulSoup is None:
                   raise RuntimeError("instala beautifulsoup4 o configura EBAY_CLIENT_ID/SECRET")
-              r = s.get(
+              r = sesion_firefox().get(
                   "https://www.ebay.es/sch/i.html",
                   params={"_nkw": "ps5 consola", "_udlo": int(pmin), "_udhi": int(pmax),
                           "LH_PrefLoc": 1, "_sop": 10, "_ipg": 120},
@@ -535,25 +550,41 @@ jobs:
                   m = re.search(r"/itm/(\d+)", a["href"])
                   if precio is None or not m:
                       continue
+                  texto = li.get_text(" ", strip=True)
+                  f = re.search(r"Publicado el ([a-z]{3})\.? (\d{1,2})", texto)
+                  mes = MESES_EBAY.get(f.group(1)) if f else None
+                  if not mes:
+                      continue  # sin fecha de publicación: no sabemos si es nuevo
+                  hoy = datetime.now(MADRID)
+                  fecha = datetime(hoy.year - (mes > hoy.month), mes, int(f.group(2)), 23, 59, tzinfo=MADRID)
+                  if fecha.timestamp() * 1000 < NUEVOS_DESDE_MS or (hoy - fecha).days > 1:
+                      continue  # publicado antes de empezar a vigilar
+                  ce = re.search(r"\+ ?([\d.,]+) ?EUR de envío", texto)
                   yield Anuncio(fuente="eBay", id=m.group(1), titulo=titulo, precio=precio,
-                                url=f"https://www.ebay.es/itm/{m.group(1)}", estado="segunda mano/varios")
+                                url=f"https://www.ebay.es/itm/{m.group(1)}", estado="segunda mano/varios",
+                                envio=f"📦 envío {ce.group(1)} € (eBay, con Garantía al cliente)" if ce else "📦 con envío (eBay, con Garantía al cliente)")
 
 
           def fuente_cex(s, pmin, pmax, _radio) -> Iterable[Anuncio]:
-              r = s.get(
-                  "https://wss2.cex.es.webuy.io/v3/boxes",
-                  params={"q": "playstation 5 consola", "firstRecord": 1, "count": 50,
-                          "sortBy": "sellprice", "sortOrder": "asc"},
-                  headers={"Accept": "application/json", "Origin": "https://es.webuy.com"},
+              """Buscador interno de la web de CeX (Algolia vía search.webuy.io); la API wss2 da 403."""
+              r = sesion_firefox().post(
+                  "https://search.webuy.io/1/indexes/*/queries",
+                  params={"x-algolia-api-key": "bf79f2b6699e60a18ae330a1248b452c",  # clave pública de búsqueda de su web
+                          "x-algolia-application-id": "LNNFEEWZVA"},
+                  headers={"Origin": "https://es.webuy.com", "Referer": "https://es.webuy.com/", "content-type": "text/plain"},
+                  data=json.dumps({"requests": [{
+                      "indexName": "prod_cex_es", "query": "playstation 5", "hitsPerPage": 100,
+                      "filters": "boxVisibilityOnWeb=1 AND boxSaleAllowed=1 AND sellPrice > 0 "
+                                 "AND (inStockStore=1 OR inStockOnline=1) AND (collectionQuantity>0 OR ecomQuantity>0)",
+                      "attributesToRetrieve": ["boxId", "boxName", "sellPrice", "categoryFriendlyName", "ecomQuantity"]}]}),
                   timeout=TIMEOUT,
               )
               r.raise_for_status()
-              boxes = (r.json().get("response", {}).get("data") or {}).get("boxes") or []
-              for b in boxes:
+              for b in r.json()["results"][0].get("hits", []):
+                  if "consola" not in (b.get("categoryFriendlyName") or "").lower():
+                      continue
                   precio = a_float(b.get("sellPrice"))
                   if precio is None or not (pmin <= precio <= pmax):
-                      continue
-                  if b.get("outOfStock") or b.get("ecomQuantityOnHand", 1) == 0:
                       continue
                   yield Anuncio(
                       fuente="CeX",
@@ -561,8 +592,8 @@ jobs:
                       titulo=b.get("boxName", ""),
                       precio=precio,
                       url=f"https://es.webuy.com/product-detail?id={b.get('boxId')}",
-                      estado="segunda mano (garantía tienda)",
-                      envio="sí / recogida en tienda",
+                      estado="segunda mano (garantía de tienda 24 meses)",
+                      envio="📦 envío o recogida en tienda" if b.get("ecomQuantity") else "🏬 recogida en tienda CeX",
                   )
 
 
@@ -823,8 +854,21 @@ jobs:
               "dudoso" (no se pudo comprobar: se reintenta en la siguiente pasada).
               """
               try:
-                  if a.fuente == "Milanuncios":
-                      return "ok"  # recién salido de su API de búsqueda (la web bloquea a GitHub)
+                  if a.fuente in ("Milanuncios", "CeX"):
+                      return "ok"  # recién salido de su API de búsqueda (con stock); la web bloquea a GitHub
+                  if a.fuente == "eBay":
+                      r = sesion_firefox().get(a.url, timeout=TIMEOUT, allow_redirects=True)
+                      if r.status_code in (404, 410):
+                          return "muerto"
+                      if r.status_code != 200:
+                          return "ok"  # eBay bloquea la ficha a ratos; viene de su buscador en vivo
+                      if "/itm/" not in str(r.url).lower():
+                          return "muerto"
+                      cabeza = r.text[:400_000]
+                      if RE_VENDIDO.search(cabeza) or re.search(r"(?i)esta (subasta|oferta) ha (finalizado|terminado)|ya no está disponible", cabeza):
+                          return "muerto"
+                      a.texto_pagina = texto_visible(cabeza)[:6000]
+                      return "ok"
                   if a.fuente == "Wallapop" and a.id.isalnum():
                       r = s.get(f"https://api.wallapop.com/api/v3/items/{a.id}",
                                 headers={"X-DeviceOS": "0", "Accept": "application/json"}, timeout=TIMEOUT)
@@ -859,7 +903,7 @@ jobs:
                       return "muerto"
                   a.texto_pagina = texto_visible(cabeza)[:6000]
                   return "ok"
-              except requests.RequestException:
+              except Exception:  # requests o curl_cffi: no se pudo comprobar, se reintenta luego
                   return "dudoso"
 
 
