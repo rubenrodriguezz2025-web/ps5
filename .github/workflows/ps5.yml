@@ -1073,15 +1073,22 @@ jobs:
               return estado
 
 
-          def avisar(titulo: str, cuerpo: str, url: str = "", subs: list | None = None) -> None:
-              """Manda el aviso por Telegram (a todos los apuntados) y, si está configurado, WhatsApp/ntfy."""
-              texto = f"{titulo}\n{cuerpo}".strip()
+          def avisar(titulo: str, cuerpo: str, url: str = "", subs: list | None = None, html: bool = False) -> None:
+              """Manda el aviso por Telegram (a todos los apuntados) y, si está configurado, WhatsApp/ntfy.
+
+              Con html=True el texto ya viene escapado y puede llevar <code> (en Telegram se copia con un toque)."""
+              texto_tg = f"{titulo}\n{cuerpo}".strip()
+              texto = htmllib.unescape(re.sub(r"<[^>]+>", "", texto_tg)) if html else texto_tg
+              if html:
+                  titulo, cuerpo = htmllib.unescape(titulo), htmllib.unescape(re.sub(r"<[^>]+>", "", cuerpo))
               for chat in subs if subs is not None else tg_cargar()["suscriptores"]:
                   try:
-                      datos = {"chat_id": chat, "text": texto + (f"\n\n{url}" if url else ""),
+                      datos = {"chat_id": chat, "text": texto_tg + (f"\n\n{htmllib.escape(url) if html else url}" if url else ""),
                                "disable_web_page_preview": False,
                                # De 0:00 a 8:00 (hora de España) llega en silencio, sin sonar.
                                "disable_notification": datetime.now(MADRID).hour < 8}
+                      if html:
+                          datos["parse_mode"] = "HTML"
                       if url:
                           datos["reply_markup"] = {"inline_keyboard": [[{"text": "👀 Ver el anuncio", "url": url}]]}
                       for intento in range(3):  # reintenta si Telegram pide esperar (429) o falla la red
@@ -1091,6 +1098,8 @@ jobs:
                           except Exception:
                               if intento == 2:
                                   raise
+                              if intento == 1 and datos.pop("parse_mode", None):
+                                  datos["text"] = texto + (f"\n\n{url}" if url else "")  # si el HTML falla, va en texto normal
                               time.sleep(3)
                   except Exception as e:
                       print(f"   (Telegram a un chat falló: {type(e).__name__})", file=sys.stderr)
@@ -1178,36 +1187,74 @@ jobs:
                   print(f"         {a.url}")
 
 
+          FALLOS = [  # (patrón, cómo se cuenta en el aviso); los que el filtro no descarta pero conviene preguntar
+              (r"ruido|ventilador|hace mucho ruido", "ruido o ventilador"),
+              (r"se calienta|calentamiento|sobrecalient", "se calienta"),
+              (r"\bdrift\b|mando (?:roto|falla|con fallo)", "mando con fallo (drift)"),
+              (r"no lee|lector (?:falla|no funciona|roto)", "fallo del lector"),
+              (r"sin mando", "sin mando"),
+              (r"ara[ñn]az|golpe|abollad|rayad", "golpes o arañazos"),
+              (r"reparad|abierta por|sin precinto de garant", "reparada o abierta"),
+              (r"se apaga|se reinicia|pantalla azul|modo seguro", "se apaga o se reinicia"),
+              (r"baneada|baneo", "cuenta o consola baneada"),
+              (r"puerto hdmi|hdmi (?:roto|falla|no)", "fallo del HDMI"),
+          ]
+
+
+          MENSAJES_ENVIO = [
+              "Hola, me interesa. ¿Funciona todo bien, sin ruidos ni fallos? Si es así la compro ahora con envío.",
+              "Buenas, ¿la consola va perfecta, sin fallos de lector ni de mandos? Si me confirmas, la compro ya con envío.",
+              "Hola, ¿todo funciona correctamente y sin ruidos raros? Si es así te la compro ahora mismo con envío.",
+          ]
+          MENSAJES_MANO = [
+              "Hola, ¿sigue disponible? Estoy en {ciudad} y puedo recogerla hoy o mañana. ¿Funciona todo bien, sin ruidos ni fallos?",
+              "Buenas, me interesa la PS5. Puedo pasar a recogerla en {ciudad} cuando te venga bien. ¿Va todo perfecto, lector y mandos?",
+              "Hola, ¿la tienes aún? Soy de cerca de {ciudad} y podría quedar hoy. ¿Tiene algún fallo o ruido?",
+          ]
+
+
           def mensaje(a: Anuncio) -> tuple[str, str]:
+              """Título y cuerpo del aviso en HTML de Telegram (mandar con avisar(..., html=True))."""
+              e = htmllib.escape
               extra = " · ".join(x for x in [a.estado, a.ubicacion, a.envio] if x)
-              lineas = [a.titulo, extra]
+              lineas = [e(a.titulo), e(extra)]
               if a.ia:
                   icono = "🟢" if a.ia["veredicto"] == "avisar" else "🟡"
-                  lineas.append(f"{icono} IA: {a.ia.get('resumen', '')} (riesgo {a.ia['riesgo_estafa']}/100)")
+                  lineas.append(e(f"{icono} IA: {a.ia.get('resumen', '')} (riesgo {a.ia['riesgo_estafa']}/100)"))
                   if a.ia.get("senales"):
-                      lineas.append("⚠ " + "; ".join(a.ia["senales"][:3]))
+                      lineas.append(e("⚠ " + "; ".join(a.ia["senales"][:3])))
               if a.alertas:
-                  lineas.append(" | ".join(a.alertas))
+                  lineas.append(e(" | ".join(a.alertas)))
+              texto_todo = f"{a.titulo} {a.descripcion} {a.texto_pagina}".lower()
+              fallos = [nombre for patron, nombre in FALLOS
+                    if any(not re.search(r"\b(sin|ni|ningún|ninguna|no tiene|cero)\b[^.,;]{0,25}$", texto_todo[max(0, m.start() - 30):m.start()])
+                           for m in re.finditer(patron, texto_todo))]  # «sin ruidos» no cuenta
+              if fallos:
+                  lineas.append(e("⚠️ Ojo, el anuncio menciona: " + ", ".join(fallos[:5]) + ". Pregúntalo antes de comprar."))
               if a.fuente == "Milanuncios":
                   lineas.append(f"✔️ Recién publicado (visto a las {datetime.now(MADRID):%H:%M})")
               else:
                   lineas.append(f"✔️ Enlace comprobado {datetime.now(MADRID):%H:%M}: anuncio activo")
-              if a.fuente == "Wallapop" and "con envío" in a.envio:
-                  lineas.append("👀 Abre el anuncio (botón de abajo) y mira fotos y descripción. Si te convence, cómpralo dentro de Wallapop con envío: va protegido.")
-                  lineas.append("🚫 Para que no te baneen: no mandes el mismo mensaje a muchos, ni teléfono, enlaces o Bizum en el chat.")
-              elif a.fuente == "Wallapop":
-                  lineas.append("👀 Abre el anuncio (botón de abajo). Si te interesa, un mensaje corto y propio (\"Hola, ¿sigue disponible? Puedo recogerla hoy\").")
-                  lineas.append("🤝 Queda en sitio público, comprueba que enciende y lee un juego antes de pagar. Sin señales por adelantado.")
-                  lineas.append("🚫 Para que no te baneen: no copies el mismo mensaje a muchos, ni teléfono ni enlaces en el chat.")
+              variante = sum(map(ord, a.id)) % 3  # cada anuncio, una redacción distinta (no el mismo texto a todos)
+              ciudad = (a.ubicacion or "tu zona").split(",")[0].strip() or "tu zona"
+              con_envio = "con envío" in a.envio or a.fuente == "Vinted"
+              if a.fuente in ("Wallapop", "Vinted") and con_envio:
+                  lineas.append(e(f"🛒 Con envío y protegido: si fotos y precio cuadran, cómprala YA con el botón «Comprar» de {a.fuente} "
+                                  "(no hace falta escribir; el pago queda retenido hasta que la recibes y la pruebas)."))
+                  lineas.append("✉️ Si quieres preguntar antes, toca para copiar:\n<code>" + e(MENSAJES_ENVIO[variante]) + "</code>")
+              elif a.fuente in ("Wallapop", "Milanuncios") and "solo en mano" in a.envio:
+                  lineas.append(e("🤝 Está cerca: en mano es lo mejor, la pruebas antes de pagar. Toca para copiar y envíalo:"))
+                  lineas.append("<code>" + e(MENSAJES_MANO[variante].format(ciudad=ciudad)) + "</code>")
+                  lineas.append(e("✅ Al quedar: sitio público, que encienda, lea un juego y los mandos respondan. Paga al final, nunca señal."))
               elif a.fuente == "Milanuncios":
-                  lineas.append("👀 Abre el anuncio (botón de abajo). Milanuncios no protege como Wallapop: paga solo con su pago seguro "
-                                "o en mano tras probarla. Nunca Bizum, transferencia ni señal.")
-                  lineas.append("🚫 Para que no te baneen: mensaje corto y propio, no copies el mismo a muchos.")
-              elif a.fuente == "Vinted":
-                  lineas.append("👀 Abre el anuncio (botón de abajo) y míralo bien. Si te convence, compra dentro de Vinted: va protegido. Nunca pagues fuera de la app.")
-              elif a.estado.startswith("segunda mano") and "Garantía" not in a.estado:
-                  lineas.append("💡 Paga solo dentro de la plataforma (nunca Bizum ni transferencia).")
-              return f"🎮 {('PS5 ' + a.modelo).strip()} · {a.precio:.0f} € · {a.fuente}", "\n".join(x for x in lineas if x)
+                  lineas.append(e("👀 Milanuncios no protege como Wallapop: paga solo con su pago seguro o en mano tras probarla. "
+                                  "Nunca Bizum, transferencia ni señal."))
+                  lineas.append("✉️ Toca para copiar:\n<code>" + e(MENSAJES_ENVIO[variante]) + "</code>")
+              elif a.estado.startswith("segunda mano") and "garantía" not in a.estado.lower():
+                  lineas.append(e("💡 Paga solo dentro de la plataforma (nunca Bizum ni transferencia)."))
+              if a.fuente in ("Wallapop", "Vinted", "Milanuncios"):
+                  lineas.append(e("🚫 Antibaneo: escribe solo a los que te interesen de verdad (pocos al día), sin teléfono, enlaces ni Bizum."))
+              return e(f"🎮 {('PS5 ' + a.modelo).strip()} · {a.precio:.0f} € · {a.fuente}"), "\n".join(x for x in lineas if x)
 
 
           def main() -> None:
@@ -1247,8 +1294,11 @@ jobs:
                   estado_tg = tg_atender_altas(args)
                   subs = estado_tg["suscriptores"]
                   if args.probar_aviso:
-                      avisar("🎮 Prueba del rastreador de PS5", "Si ves esto, los avisos funcionan.",
-                             "https://www.vinted.es/catalog?search_text=ps5", subs)
+                      ej = Anuncio("Wallapop", "ejemplo1", "PS5 Slim 1TB con lector", 420, "https://es.wallapop.com/app/search?keywords=ps5",
+                                   descripcion="Funciona perfecta, sin ruidos. El mando tiene un poco de drift.",
+                                   estado="segunda mano", ubicacion="Cuenca, Cuenca", envio="🤝 solo en mano")
+                      t, c = mensaje(ej)
+                      avisar("🧪 EJEMPLO, no es un anuncio real · " + t, c, ej.url, subs, html=True)
                       print(f"Aviso de prueba enviado a {len(subs)} chat(s) de Telegram.")
                       return
 
@@ -1323,7 +1373,7 @@ jobs:
                   else:
                       for a in verificados:
                           titulo, cuerpo = mensaje(a)
-                          avisar(titulo, cuerpo, a.url, subs)
+                          avisar(titulo, cuerpo, a.url, subs, html=True)
                   guardar(verificados, vistos)
                   if not args.loop or (args.duracion and time.time() - inicio + args.loop * 60 > args.duracion * 60):
                       break
