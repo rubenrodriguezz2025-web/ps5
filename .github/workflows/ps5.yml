@@ -14,6 +14,10 @@ on:
         description: "Mandar solo un aviso de prueba"
         type: boolean
         default: false
+      sembrar:
+        description: "Dar por visto todo lo que hay ahora, sin avisar"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -143,6 +147,11 @@ jobs:
 
           # Recogida en mano: solo se avisa de anuncios "solo en mano" dentro de estas zonas.
           # Los que se pueden enviar (Wallapop Envíos, con protección) se avisan estén donde estén.
+          # Solo anuncios de Wallapop publicados desde este momento (8-dic-2026 ~15:40): los de antes
+          # ya los ha visto y contactado. Además, nada con más de 6 h, para no avisar de reactivados.
+          NUEVOS_DESDE_MS = 1796740726718
+          MAX_HORAS = 6
+
           ZONAS_EN_MANO = [  # (lat, lon, radio_km, nombre)
               (40.0704, -2.1374, 60, "Cuenca"),
               (39.4699, -0.3763, 50, "Valencia"),
@@ -394,6 +403,11 @@ jobs:
                       precio = a_float(it.get("price"))
                       if precio is None:
                           continue
+                      creado = it.get("created_at") or 0
+                      if creado < max(NUEVOS_DESDE_MS, (time.time() - MAX_HORAS * 3600) * 1000):
+                          continue  # anuncio antiguo: ya visto
+                      if (it.get("reserved") or {}).get("flag"):
+                          continue  # reservado
                       loc = it.get("location") or {}
                       envio = it.get("shipping") or {}
                       con_envio = bool(envio.get("user_allows_shipping") or it.get("shipping_allowed"))
@@ -1089,6 +1103,7 @@ jobs:
               ap.add_argument("--top", type=int, default=30, help="cuántos resultados mostrar")
               ap.add_argument("--nota-minima", type=int, default=50, help="solo avisa con esta nota o más (50)")
               ap.add_argument("--max-avisos", type=int, default=8, help="máximo de avisos por pasada (8)")
+              ap.add_argument("--sembrar", action="store_true", help="marca como visto todo lo que hay ahora, sin avisar")
               ap.add_argument("--probar-aviso", action="store_true", help="manda un aviso de prueba y sale")
               ap.add_argument("--probar-ia", action="store_true", help="prueba la revisión por IA con dos anuncios de ejemplo")
               args = ap.parse_args()
@@ -1117,6 +1132,15 @@ jobs:
                   vistos = cargar_vistos()
                   primera_vez = not vistos
                   anuncios = pasada(args)
+                  if args.sembrar or primera_vez:
+                      # Sin avisar: lo que ya hay se da por visto y solo se avisa de lo que salga después.
+                      vistos |= {a.clave for a in anuncios}
+                      guardar([], vistos)
+                      print(f"Sembrado: {len(anuncios)} anuncios actuales marcados como vistos, sin avisar.")
+                      if not args.loop:
+                          break
+                      time.sleep(args.loop * 60)
+                      continue
                   candidatos = [a for a in anuncios if a.clave not in vistos]
                   mostrar(anuncios, {a.clave for a in candidatos}, args.top)
 
@@ -1180,7 +1204,7 @@ jobs:
 
       - name: Buscar, verificar, revisar con IA y avisar
         if: ${{ !inputs.prueba }}
-        run: python buscar_ps5.py $PS5_ARGS
+        run: python buscar_ps5.py $PS5_ARGS ${{ inputs.sembrar && '--sembrar' || '' }}
 
       - name: Guardar estado (anuncios vistos y apuntados al bot)
         if: always()
