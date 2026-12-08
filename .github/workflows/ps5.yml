@@ -43,13 +43,13 @@ jobs:
       WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
       WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
       # Presupuesto: cambia estos números si quieres
-      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 0.75 --duracion 20 --nota-minima 40 --sospechoso 260"
+      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 0.5 --duracion 20 --nota-minima 40 --sospechoso 260"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q requests beautifulsoup4
+      - run: pip install -q requests beautifulsoup4 curl_cffi
 
       # El estado (anuncios ya vistos y apuntados al bot) se guarda en la caché de Actions,
       # no en el repo: así el repo puede ser público sin enseñar los chats de Telegram.
@@ -436,31 +436,39 @@ jobs:
                   time.sleep(1.5)
 
 
+          RE_VINTED = re.compile(r'alt="([^"]+)"[^>]*data-testid="product-item-id-(\d+)--image--img"')
+
+
           def fuente_vinted(s, pmin, pmax, _radio) -> Iterable[Anuncio]:
-              s.get("https://www.vinted.es/", timeout=TIMEOUT)  # obtiene cookie de sesión
-              for q in CONSULTAS[:3]:
-                  r = s.get(
-                      "https://www.vinted.es/api/v2/catalog/items",
-                      params={"search_text": q, "price_from": int(pmin), "price_to": int(pmax),
-                              "currency": "EUR", "order": "newest_first", "per_page": 96},
-                      headers={"Accept": "application/json"},
-                      timeout=TIMEOUT,
-                  )
+              """Vinted bloquea su API a los robots; se lee la página del catálogo haciéndose pasar
+              por Chrome (curl_cffi), que sí responde desde los servidores de GitHub."""
+              from curl_cffi import requests as cr
+              v = cr.Session(impersonate="chrome")
+              for q in ("ps5", "playstation 5"):
+                  r = v.get("https://www.vinted.es/catalog",
+                            params={"search_text": q, "price_from": int(pmin), "price_to": int(pmax),
+                                    "currency": "EUR", "order": "newest_first"}, timeout=TIMEOUT)
                   r.raise_for_status()
-                  for it in r.json().get("items", []):
-                      precio = a_float(it.get("total_item_price") or it.get("price"))
-                      if precio is None:
+                  html = r.text
+                  for alt, iid in RE_VINTED.findall(html):
+                      alt = htmllib.unescape(alt)
+                      precios = re.findall(r"([\d.]+)\s*€", alt)
+                      if not precios:
                           continue
+                      precio = float(precios[0])
+                      titulo = alt.split(", brand:")[0].split(", condition:")[0]
+                      cond = re.search(r"condition: ([^,]+)", alt)
+                      slug = re.search(r'href="/items/' + iid + r'-([^"?]+)', html)
                       yield Anuncio(
                           fuente="Vinted",
-                          id=str(it.get("id")),
-                          titulo=it.get("title", ""),
+                          id=iid,
+                          titulo=titulo,
                           precio=precio,
-                          url=it.get("url") or f"https://www.vinted.es/items/{it.get('id')}",
-                          estado="segunda mano",
-                          envio="sí (protección comprador)",
+                          url=f"https://www.vinted.es/items/{iid}" + (f"-{slug.group(1)}" if slug else ""),
+                          estado="segunda mano" + (f" ({cond.group(1)})" if cond else ""),
+                          envio="sí (Vinted, con protección al comprador" + (f"; total {precios[1]} €)" if len(precios) > 1 else ")"),
                       )
-                  time.sleep(1.5)
+                  time.sleep(1)
 
 
           def _ebay_token() -> str | None:
@@ -1134,9 +1142,9 @@ jobs:
 
               inicio, vuelta, solo_todas = time.time(), 0, args.solo
               while True:
-                  # En bucle: Wallapop en cada vuelta (~cada minuto); el resto de fuentes, 1 de cada 10.
+                  # En bucle: Wallapop, Vinted, Chollometro y canales en cada vuelta; tiendas, 1 de cada 4.
                   if args.loop:
-                      args.solo = solo_todas if vuelta % 10 == 0 else "wallapop"
+                      args.solo = solo_todas if vuelta % 4 == 0 else "wallapop,vinted,chollometro,telegram"
                       vuelta += 1
                   estado_tg = tg_atender_altas(args)
                   subs = estado_tg["suscriptores"]
