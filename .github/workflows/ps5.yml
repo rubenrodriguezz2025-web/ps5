@@ -801,9 +801,12 @@ jobs:
                           reservado = (d.get("reserved") or {}).get("flag") if isinstance(d.get("reserved"), dict) else d.get("reserved")
                           if flags.get("sold") or flags.get("reserved") or reservado or (d.get("sold") or {}).get("flag"):
                               return "muerto"
-                          precio = a_float(d.get("price"))
+                          p = d.get("price")
+                          if isinstance(p, dict):  # la ficha trae {"cash": {"amount": 550.0}}
+                              p = (p.get("cash") or p).get("amount")
+                          precio = a_float(p)
                           if precio:
-                              a.precio = precio  # por si lo ha cambiado
+                              a.precio = precio  # el precio real de la ficha (el buscador puede ir atrasado)
                           a.texto_pagina = f"{d.get('title', '')}\n{d.get('description', '')}"[:6000]
                           return "ok"
                   r = s.get(a.url, timeout=TIMEOUT, allow_redirects=True)
@@ -1191,6 +1194,10 @@ jobs:
                               vistos.add(a.clave)      # en la 1ª pasada no se avisa del resto
                           continue
                       r = verificar(s, a)
+                      if r == "ok" and not (args.min <= a.precio <= args.max):
+                          print(f"   {a.fuente}: el precio real es {a.precio:.0f} €, fuera de presupuesto")
+                          vistos.add(a.clave)
+                          continue
                       if r == "ok":
                           a.ia = revisar_con_ia(a, args.max) or {}
                           if a.ia.get("veredicto") == "descartar":
