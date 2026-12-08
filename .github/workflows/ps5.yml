@@ -7,7 +7,7 @@ name: Rastreador PS5
 
 on:
   schedule:
-    - cron: "*/5 7-23 * * *"    # cada 5 min (el mínimo de GitHub) de 8:00 a 01:00 hora de España en invierno
+    - cron: "*/10 * * * *"   # cada ejecución busca cada 2 min durante 20 min; GitHub a veces se retrasa, así se solapan
   workflow_dispatch:
     inputs:
       prueba:
@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: write   # para encadenar la siguiente ejecución (el reloj de GitHub falla a veces)
 
 concurrency:
   group: ps5
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   buscar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -42,7 +43,7 @@ jobs:
       WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
       WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
       # Presupuesto: cambia estos números si quieres
-      PS5_ARGS: "--max 500 --min 250 --top 15"
+      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 2 --duracion 20"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -129,6 +130,9 @@ jobs:
           import xml.etree.ElementTree as ET
           from dataclasses import dataclass, field
           from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          MADRID = ZoneInfo("Europe/Madrid")
           from pathlib import Path
           from typing import Callable, Iterable
           from urllib.parse import urljoin
@@ -985,7 +989,9 @@ jobs:
               for chat in subs if subs is not None else tg_cargar()["suscriptores"]:
                   try:
                       datos = {"chat_id": chat, "text": texto + (f"\n\n{url}" if url else ""),
-                               "disable_web_page_preview": False}
+                               "disable_web_page_preview": False,
+                               # De 0:00 a 8:00 (hora de España) llega en silencio, sin sonar.
+                               "disable_notification": datetime.now(MADRID).hour < 8}
                       if url:
                           datos["reply_markup"] = {"inline_keyboard": [[{"text": "🔗 Abrir anuncio", "url": url}]]}
                       _tg("sendMessage", **datos)
@@ -1028,7 +1034,7 @@ jobs:
                   if nuevo_fichero:
                       w.writerow(["fecha", "puntuacion", "precio", "modelo", "fuente", "titulo",
                                   "estado", "ubicacion", "envio", "alertas", "url"])
-                  ahora = datetime.now().strftime("%Y-%m-%d %H:%M")
+                  ahora = datetime.now(MADRID).strftime("%Y-%m-%d %H:%M")
                   for a in nuevos:
                       w.writerow([ahora, a.puntuacion, f"{a.precio:.2f}", a.modelo, a.fuente, a.titulo,
                                   a.estado, a.ubicacion, a.envio, " | ".join(a.alertas), a.url])
@@ -1085,7 +1091,7 @@ jobs:
                       lineas.append("⚠ " + "; ".join(a.ia["senales"][:3]))
               if a.alertas:
                   lineas.append(" | ".join(a.alertas))
-              lineas.append(f"✔️ Enlace comprobado {datetime.now():%H:%M}: anuncio activo")
+              lineas.append(f"✔️ Enlace comprobado {datetime.now(MADRID):%H:%M}: anuncio activo")
               if a.estado.startswith("segunda mano") and "Garantía" not in a.estado:
                   lineas.append("💡 Paga solo dentro de la plataforma (nunca Bizum ni transferencia).")
               return f"🎮 PS5 {a.modelo} · {a.precio:.0f} € · {a.fuente}", "\n".join(x for x in lineas if x)
@@ -1103,6 +1109,7 @@ jobs:
               ap.add_argument("--top", type=int, default=30, help="cuántos resultados mostrar")
               ap.add_argument("--nota-minima", type=int, default=50, help="solo avisa con esta nota o más (50)")
               ap.add_argument("--max-avisos", type=int, default=8, help="máximo de avisos por pasada (8)")
+              ap.add_argument("--duracion", type=float, default=0, help="con --loop, parar tras N minutos")
               ap.add_argument("--sembrar", action="store_true", help="marca como visto todo lo que hay ahora, sin avisar")
               ap.add_argument("--probar-aviso", action="store_true", help="manda un aviso de prueba y sale")
               ap.add_argument("--probar-ia", action="store_true", help="prueba la revisión por IA con dos anuncios de ejemplo")
@@ -1118,6 +1125,7 @@ jobs:
                       print(a.titulo, "→", json.dumps(revisar_con_ia(a, args.max), ensure_ascii=False, indent=1))
                   return
 
+              inicio = time.time()
               while True:
                   estado_tg = tg_atender_altas(args)
                   subs = estado_tg["suscriptores"]
@@ -1127,7 +1135,7 @@ jobs:
                       print(f"Aviso de prueba enviado a {len(subs)} chat(s) de Telegram.")
                       return
 
-                  print(f"\n=== {datetime.now():%d/%m %H:%M} · PS5 entre {args.min:.0f} y {args.max:.0f} € "
+                  print(f"\n=== {datetime.now(MADRID):%d/%m %H:%M} · PS5 entre {args.min:.0f} y {args.max:.0f} € "
                         f"· {len(subs)} suscriptor(es) ===")
                   vistos = cargar_vistos()
                   primera_vez = not vistos
@@ -1137,9 +1145,8 @@ jobs:
                       vistos |= {a.clave for a in anuncios}
                       guardar([], vistos)
                       print(f"Sembrado: {len(anuncios)} anuncios actuales marcados como vistos, sin avisar.")
-                      if not args.loop:
+                      if args.sembrar:
                           break
-                      time.sleep(args.loop * 60)
                       continue
                   candidatos = [a for a in anuncios if a.clave not in vistos]
                   mostrar(anuncios, {a.clave for a in candidatos}, args.top)
@@ -1189,7 +1196,7 @@ jobs:
                           titulo, cuerpo = mensaje(a)
                           avisar(titulo, cuerpo, a.url, subs)
                   guardar(verificados, vistos)
-                  if not args.loop:
+                  if not args.loop or (args.duracion and time.time() - inicio + args.loop * 60 > args.duracion * 60):
                       break
                   time.sleep(args.loop * 60)
 
@@ -1214,3 +1221,11 @@ jobs:
             vistos_ps5.json
             telegram_ps5.json
           key: ps5-estado-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Encadena la siguiente búsqueda al acabar: así no depende solo del reloj de GitHub,
+      # que en repos nuevos tarda o se salta ejecuciones. Si ya hay una en cola, GitHub no duplica.
+      - name: Lanzar la siguiente
+        if: ${{ always() && !inputs.prueba && !inputs.sembrar }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ps5.yml --ref main -R "$GITHUB_REPOSITORY" || true
