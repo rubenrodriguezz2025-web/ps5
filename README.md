@@ -1,6 +1,6 @@
 # Rastreador de PS5 → Telegram
 
-Busca PS5 entre 250 y 500 € cada 2 minutos, día y noche, y manda por Telegram solo los anuncios **publicados después del 8-dic-2026 a las 15:40** (los anteriores ya están vistos), con su enlace comprobado. De 0:00 a 8:00 los avisos llegan en silencio.
+Busca PS5 entre 250 y 500 € cada ~45 segundos (Wallapop; tiendas y canales cada ~10 min), día y noche, y manda por Telegram solo los anuncios **publicados después del 8-dic-2026 a las 15:40** (los anteriores ya están vistos), con su enlace comprobado. De 0:00 a 8:00 los avisos llegan en silencio.
 
 - **Para recibir avisos:** escribe `/start` al bot en Telegram. `/stop` para dejar de recibirlos.
 - **Qué avisa:** Wallapop (lo más nuevo primero), tiendas de reacondicionado y canales de chollos. De Wallapop, los que se pueden **enviar** (con la protección de Wallapop Envíos) se avisan estén donde estén; los de **solo en mano**, solo si están a menos de 60 km de Cuenca o 50 km de Valencia.
