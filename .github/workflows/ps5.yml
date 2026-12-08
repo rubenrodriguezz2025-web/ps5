@@ -24,7 +24,7 @@ permissions:
   actions: write   # para encadenar la siguiente ejecución (el reloj de GitHub falla a veces)
 
 concurrency:
-  group: ps5
+  group: ps5${{ inputs.prueba && '-prueba' || '' }}
   cancel-in-progress: false
 
 jobs:
