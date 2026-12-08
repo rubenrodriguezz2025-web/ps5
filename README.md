@@ -1,6 +1,6 @@
 # Rastreador de PS5 → Telegram
 
-Busca PS5 entre 250 y 500 € cada 5 minutos (de 8:00 a 01:00) y manda cada anuncio nuevo por Telegram con su enlace, ya comprobado.
+Busca PS5 entre 250 y 500 € cada 2 minutos, día y noche, y manda por Telegram solo los anuncios **publicados después del 8-dic-2026 a las 15:40** (los anteriores ya están vistos), con su enlace comprobado. De 0:00 a 8:00 los avisos llegan en silencio.
 
 - **Para recibir avisos:** escribe `/start` al bot en Telegram. `/stop` para dejar de recibirlos.
 - **Qué avisa:** Wallapop (lo más nuevo primero), tiendas de reacondicionado y canales de chollos. De Wallapop, los que se pueden **enviar** (con la protección de Wallapop Envíos) se avisan estén donde estén; los de **solo en mano**, solo si están a menos de 60 km de Cuenca o 50 km de Valencia.
@@ -8,4 +8,4 @@ Busca PS5 entre 250 y 500 € cada 5 minutos (de 8:00 a 01:00) y manda cada anun
 - **Cambiar el presupuesto:** `PS5_ARGS` en `.github/workflows/ps5.yml`. Las zonas de recogida: `ZONAS_EN_MANO` en el mismo archivo.
 - **Probar el aviso:** pestaña Actions → «Rastreador PS5» → Run workflow → marcar «prueba».
 - **Secretos:** `TELEGRAM_TOKEN` (obligatorio), `TELEGRAM_CHAT_ID` (chats fijos). El estado va en la caché de Actions, no en el repo.
-- GitHub retrasa a veces las ejecuciones programadas unos minutos: es normal.
+- Cada ejecución dura unos 20 min y al acabar lanza la siguiente; el reloj de GitHub (cada 10 min) hace de reserva.
