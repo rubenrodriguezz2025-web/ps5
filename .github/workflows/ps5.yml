@@ -261,7 +261,7 @@ jobs:
               t = texto.lower()
               if re.search(r"\bpro\b", t):
                   return "Pro"
-              digital = bool(re.search(r"digital|sin lector|sin disco", t))
+              digital = bool(re.search(r"\bdigital\b|sin lector|sin disco", t)) and not re.search(r"con lector|de disco|con disco", t)
               slim = "slim" in t or bool(re.search(r"\b1\s?tb\b", t))
               if slim and digital:
                   return "Slim Digital"
@@ -723,12 +723,45 @@ jobs:
 
 
           def fuente_milanuncios(s, pmin, pmax, _radio) -> Iterable[Anuncio]:
-              actor, entrada = APIFY_MILANUNCIOS
-              for it in _apify_items(actor, entrada(pmin, pmax)):
-                  a = _de_apify("Milanuncios", it)
-                  if a:
-                      a.alertas.append("Milanuncios no tiene protección al comprador")
-                      yield a
+              """API de búsqueda que usa la propia web de Milanuncios (gratis; responde desde GitHub)."""
+              from datetime import timezone
+              r = s.get("https://searchapi.gw.milanuncios.com/v3/classifieds",
+                        params={"text": "ps5", "sort": "date", "limit": 30,
+                                "priceFrom": int(pmin), "priceTo": int(pmax)},
+                        headers={"Accept": "application/json"}, timeout=TIMEOUT)
+              r.raise_for_status()
+              limite = max(NUEVOS_DESDE_MS / 1000, time.time() - MAX_HORAS * 3600)
+              for it in r.json().get("ads", []):
+                  if it.get("transaction") != "supply":
+                      continue  # «busco/compro»
+                  try:
+                      pub = datetime.strptime(it["publicationDate"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                  except (KeyError, ValueError):
+                      continue
+                  if pub.timestamp() < limite:
+                      continue  # publicado antes: ya visto (los «renovados» también caen aquí)
+                  precio = a_float(((it.get("price") or {}).get("cash") or {}).get("value"))
+                  if precio is None:
+                      continue
+                  loc = it.get("location") or {}
+                  prov = (loc.get("province") or {}).get("slug", "")
+                  con_envio = bool(it.get("shipping"))
+                  if not con_envio and prov not in ("cuenca", "valencia"):
+                      continue  # solo en mano y fuera de las provincias de Cuenca y Valencia
+                  ubicacion = ", ".join(x for x in [(loc.get("city") or {}).get("name"),
+                                                    (loc.get("province") or {}).get("name")] if x)
+                  a = Anuncio(
+                      fuente="Milanuncios",
+                      id=str(it.get("id")),
+                      titulo=it.get("title", ""),
+                      descripcion=(it.get("description") or "")[:400],
+                      precio=precio,
+                      url="https://www.milanuncios.com" + it.get("url", ""),
+                      ubicacion=ubicacion,
+                      estado="segunda mano" if it.get("type") != "professional" else "segunda mano (tienda)",
+                      envio="📦 con envío" if con_envio else "🤝 solo en mano",
+                  )
+                  yield a
 
 
           def fuente_apify_extra(s, pmin, pmax, _radio) -> Iterable[Anuncio]:
@@ -790,6 +823,8 @@ jobs:
               "dudoso" (no se pudo comprobar: se reintenta en la siguiente pasada).
               """
               try:
+                  if a.fuente == "Milanuncios":
+                      return "ok"  # recién salido de su API de búsqueda (la web bloquea a GitHub)
                   if a.fuente == "Wallapop" and a.id.isalnum():
                       r = s.get(f"https://api.wallapop.com/api/v3/items/{a.id}",
                                 headers={"X-DeviceOS": "0", "Accept": "application/json"}, timeout=TIMEOUT)
@@ -1109,7 +1144,10 @@ jobs:
                       lineas.append("⚠ " + "; ".join(a.ia["senales"][:3]))
               if a.alertas:
                   lineas.append(" | ".join(a.alertas))
-              lineas.append(f"✔️ Enlace comprobado {datetime.now(MADRID):%H:%M}: anuncio activo")
+              if a.fuente == "Milanuncios":
+                  lineas.append(f"✔️ Recién publicado (visto a las {datetime.now(MADRID):%H:%M})")
+              else:
+                  lineas.append(f"✔️ Enlace comprobado {datetime.now(MADRID):%H:%M}: anuncio activo")
               if a.fuente == "Wallapop" and "con envío" in a.envio:
                   lineas.append("👀 Abre el anuncio (botón de abajo) y mira fotos y descripción. Si te convence, cómpralo dentro de Wallapop con envío: va protegido.")
                   lineas.append("🚫 Para que no te baneen: no mandes el mismo mensaje a muchos, ni teléfono, enlaces o Bizum en el chat.")
@@ -1117,11 +1155,15 @@ jobs:
                   lineas.append("👀 Abre el anuncio (botón de abajo). Si te interesa, un mensaje corto y propio (\"Hola, ¿sigue disponible? Puedo recogerla hoy\").")
                   lineas.append("🤝 Queda en sitio público, comprueba que enciende y lee un juego antes de pagar. Sin señales por adelantado.")
                   lineas.append("🚫 Para que no te baneen: no copies el mismo mensaje a muchos, ni teléfono ni enlaces en el chat.")
+              elif a.fuente == "Milanuncios":
+                  lineas.append("👀 Abre el anuncio (botón de abajo). Milanuncios no protege como Wallapop: paga solo con su pago seguro "
+                                "o en mano tras probarla. Nunca Bizum, transferencia ni señal.")
+                  lineas.append("🚫 Para que no te baneen: mensaje corto y propio, no copies el mismo a muchos.")
               elif a.fuente == "Vinted":
                   lineas.append("👀 Abre el anuncio (botón de abajo) y míralo bien. Si te convence, compra dentro de Vinted: va protegido. Nunca pagues fuera de la app.")
               elif a.estado.startswith("segunda mano") and "Garantía" not in a.estado:
                   lineas.append("💡 Paga solo dentro de la plataforma (nunca Bizum ni transferencia).")
-              return f"🎮 PS5 {a.modelo} · {a.precio:.0f} € · {a.fuente}", "\n".join(x for x in lineas if x)
+              return f"🎮 {('PS5 ' + a.modelo).strip()} · {a.precio:.0f} € · {a.fuente}", "\n".join(x for x in lineas if x)
 
 
           def main() -> None:
@@ -1154,9 +1196,9 @@ jobs:
 
               inicio, vuelta, solo_todas = time.time(), 0, args.solo
               while True:
-                  # En bucle: Wallapop, Vinted, Chollometro y canales en cada vuelta; tiendas, 1 de cada 4.
+                  # En bucle: Wallapop, Vinted, Milanuncios, Chollometro y canales en cada vuelta; tiendas, 1 de cada 4.
                   if args.loop:
-                      args.solo = solo_todas if vuelta % 4 == 0 else "wallapop,vinted,chollometro,telegram"
+                      args.solo = solo_todas if vuelta % 4 == 0 else "wallapop,vinted,milanuncios,chollometro,telegram"
                       vuelta += 1
                   estado_tg = tg_atender_altas(args)
                   subs = estado_tg["suscriptores"]
