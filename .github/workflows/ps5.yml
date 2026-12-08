@@ -43,7 +43,7 @@ jobs:
       WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
       WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
       # Presupuesto: cambia estos números si quieres
-      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 2 --duracion 20"
+      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 0.75 --duracion 20 --nota-minima 40 --sospechoso 260"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -288,7 +288,7 @@ jobs:
                   if not (re.search(r"\b(consola|pack)\b", tl) or re.match(r"^\s*(sony\s+)?(ps\s?5|playstation\s?5|play\s?5)\b", tl)):
                       return False
                   # Pero nunca si está rota, es para piezas, es PS4/Portal, o solo caja.
-                  if re.search(r"piezas|averiad|rot[ao]\b|no funciona|no enciende|caja vac|solo caja|portal|ps\s?4|alquil|busco|compro|baneada", tl):
+                  if re.search(r"piezas|averiad|dañad|estropead|placa base|rot[ao]\b|no funciona|no enciende|caja vac|solo caja|portal|ps\s?4|alquil|busco|compro|baneada", tl):
                       return False
               return True
 
@@ -994,9 +994,16 @@ jobs:
                                "disable_notification": datetime.now(MADRID).hour < 8}
                       if url:
                           datos["reply_markup"] = {"inline_keyboard": [[{"text": "🔗 Abrir anuncio", "url": url}]]}
-                      _tg("sendMessage", **datos)
+                      for intento in range(3):  # reintenta si Telegram pide esperar (429) o falla la red
+                          try:
+                              _tg("sendMessage", **datos)
+                              break
+                          except Exception:
+                              if intento == 2:
+                                  raise
+                              time.sleep(3)
                   except Exception as e:
-                      print(f"   (Telegram a {chat} falló: {e})", file=sys.stderr)
+                      print(f"   (Telegram a un chat falló: {type(e).__name__})", file=sys.stderr)
 
               tel, key = os.getenv("WHATSAPP_PHONE"), os.getenv("WHATSAPP_APIKEY")
               if tel and key:
@@ -1125,8 +1132,12 @@ jobs:
                       print(a.titulo, "→", json.dumps(revisar_con_ia(a, args.max), ensure_ascii=False, indent=1))
                   return
 
-              inicio = time.time()
+              inicio, vuelta, solo_todas = time.time(), 0, args.solo
               while True:
+                  # En bucle: Wallapop en cada vuelta (~cada minuto); el resto de fuentes, 1 de cada 10.
+                  if args.loop:
+                      args.solo = solo_todas if vuelta % 10 == 0 else "wallapop"
+                      vuelta += 1
                   estado_tg = tg_atender_altas(args)
                   subs = estado_tg["suscriptores"]
                   if args.probar_aviso:
@@ -1143,11 +1154,19 @@ jobs:
                   if args.sembrar or primera_vez:
                       # Sin avisar: lo que ya hay se da por visto y solo se avisa de lo que salga después.
                       vistos |= {a.clave for a in anuncios}
+                      vistos |= {"__fuente__:" + a.fuente for a in anuncios}
                       guardar([], vistos)
                       print(f"Sembrado: {len(anuncios)} anuncios actuales marcados como vistos, sin avisar.")
-                      if args.sembrar:
+                      if args.sembrar or not args.loop:
                           break
+                      time.sleep(args.loop * 60)
                       continue
+                  # Fuente (no Wallapop) que da resultados por primera vez, p. ej. tras estar caída en la
+                  # siembra: lo que trae ahora se da por visto, para no avisar de anuncios antiguos.
+                  for f in {a.fuente for a in anuncios if a.fuente != "Wallapop"}:
+                      if "__fuente__:" + f not in vistos:
+                          vistos.add("__fuente__:" + f)
+                          vistos |= {a.clave for a in anuncios if a.fuente == f}
                   candidatos = [a for a in anuncios if a.clave not in vistos]
                   mostrar(anuncios, {a.clave for a in candidatos}, args.top)
 
