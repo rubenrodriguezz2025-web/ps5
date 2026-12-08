@@ -30,7 +30,7 @@ concurrency:
 jobs:
   buscar:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -43,7 +43,7 @@ jobs:
       WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
       WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
       # Presupuesto: cambia estos números si quieres
-      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 0.5 --duracion 20 --nota-minima 40 --sospechoso 260"
+      PS5_ARGS: "--max 500 --min 250 --top 15 --loop 0.25 --duracion 40 --nota-minima 40 --sospechoso 260"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -127,6 +127,7 @@ jobs:
           import re
           import sys
           import time
+          from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
           import xml.etree.ElementTree as ET
           from dataclasses import dataclass, field
           from datetime import datetime
@@ -311,6 +312,7 @@ jobs:
               puntuacion: int = 0
               texto_pagina: str = ""
               ia: dict = field(default_factory=dict)
+              creado_ms: float = 0  # cuándo se publicó (si la fuente lo da), para medir el retraso del aviso
 
               @property
               def clave(self) -> str:
@@ -450,8 +452,9 @@ jobs:
                           ubicacion=ubicacion,
                           estado="segunda mano",
                           envio="📦 con envío" if con_envio else "🤝 solo en mano",
+                          creado_ms=creado,
                       )
-                  time.sleep(1.5)
+                  time.sleep(0.3)
 
 
           RE_VINTED = re.compile(r'alt="([^"]+)"[^>]*data-testid="product-item-id-(\d+)--image--img"')
@@ -785,6 +788,7 @@ jobs:
                   ubicacion = ", ".join(x for x in [(loc.get("city") or {}).get("name"),
                                                     (loc.get("province") or {}).get("name")] if x)
                   a = Anuncio(
+                      creado_ms=pub.timestamp() * 1000,
                       fuente="Milanuncios",
                       id=str(it.get("id")),
                       titulo=it.get("title", ""),
@@ -1151,18 +1155,38 @@ jobs:
 
           # ───────────────────────────── Bucle principal ────────────────────────────
 
+          FUENTES_LENTAS = {"tiendas", "cex", "ebay", "apify_extra"}
+          _POOL = ThreadPoolExecutor(max_workers=16)
+          _LENTAS: dict = {}  # fuente lenta -> lectura en curso
+
+
+          def _leer_fuente(nombre: str, args) -> list:
+              return list(FUENTES[nombre](sesion(), args.min, args.max, args.radio))
+
+
           def pasada(args) -> list[Anuncio]:
-              s = sesion()
+              """Lee todas las fuentes a la vez. Las rápidas (Wallapop, Vinted, Milanuncios…) se esperan
+              como mucho 25 s; las lentas (tiendas, CeX, eBay) van por detrás y lo suyo se recoge en la
+              vuelta en que terminen, así nunca retrasan el aviso de un anuncio de particular."""
               activas = [f.strip() for f in args.solo.split(",")] if args.solo else list(FUENTES)
-              todos: dict[str, Anuncio] = {}
+              futuros = {}
               for nombre in activas:
-                  fn = FUENTES.get(nombre)
-                  if not fn:
+                  if nombre not in FUENTES:
                       print(f"Fuente desconocida: {nombre}", file=sys.stderr)
                       continue
-                  n = 0
+                  if args.loop and nombre in FUENTES_LENTAS:
+                      _LENTAS.setdefault(nombre, _POOL.submit(_leer_fuente, nombre, args))
+                      continue
+                  futuros[nombre] = _POOL.submit(_leer_fuente, nombre, args)
+              for nombre, fut in list(_LENTAS.items()):
+                  if fut.done():
+                      futuros[nombre] = _LENTAS.pop(nombre)
+              limite = time.time() + 25
+              todos: dict[str, Anuncio] = {}
+              for nombre, fut in futuros.items():
                   try:
-                      for a in fn(s, args.min, args.max, args.radio):
+                      n = 0
+                      for a in fut.result(timeout=max(1, limite - time.time())):
                           if not (args.min <= a.precio <= args.max):
                               continue
                           if a.fuente != "CeX" and not es_consola_ps5(a.titulo, a.descripcion):
@@ -1170,6 +1194,8 @@ jobs:
                           todos.setdefault(a.clave, evaluar(a, args.sospechoso))
                           n += 1
                       print(f"✓ {nombre:<12} {n} candidatos")
+                  except FuturesTimeout:
+                      print(f"✗ {nombre:<12} tarda más de 25 s: se salta esta vuelta")
                   except RuntimeError as e:
                       print(f"– {nombre:<12} desactivada: {e}")
                   except Exception as e:
@@ -1345,6 +1371,7 @@ jobs:
 
                   print(f"\n=== {datetime.now(MADRID):%d/%m %H:%M} · PS5 entre {args.min:.0f} y {args.max:.0f} € "
                         f"· {len(subs)} suscriptor(es) ===")
+                  t_vuelta = time.time()
                   vistos = cargar_vistos()
                   primera_vez = not vistos
                   anuncios = pasada(args)
@@ -1395,12 +1422,19 @@ jobs:
                               a.modelo = a.ia["modelo"].replace("PS5 ", "")
                           verificados.append(a)
                           vistos.add(a.clave)
+                          if not primera_vez:
+                              titulo, cuerpo = mensaje(a)
+                              avisar(titulo, cuerpo, a.url, subs, html=True)
+                              guardar([a], vistos)
+                              if a.creado_ms:
+                                  print(f"   ⏱ {a.fuente}: aviso enviado {(time.time() * 1000 - a.creado_ms) / 60000:.1f} min "
+                                        f"después de publicarse")
                       elif r == "muerto":
                           muertos += 1
                           vistos.add(a.clave)
                       else:
                           dudosos += 1                 # se reintenta en la siguiente pasada
-                      time.sleep(0.7)
+                      time.sleep(0.2)
                   print(f"Verificación: {len(verificados)} para avisar · {muertos} vendidos/borrados · "
                         f"{descartados_ia} descartados por IA · {dudosos} sin comprobar")
 
@@ -1411,11 +1445,8 @@ jobs:
                              f"Ahora mismo hay {len(anuncios)} PS5 entre {args.min:.0f} y {args.max:.0f} €. "
                              f"Las mejores (enlaces comprobados):\n\n{lista}\n\nDesde ahora te aviso solo de las nuevas.",
                              "", subs)
-                  else:
-                      for a in verificados:
-                          titulo, cuerpo = mensaje(a)
-                          avisar(titulo, cuerpo, a.url, subs, html=True)
-                  guardar(verificados, vistos)
+                  guardar([] if not primera_vez else verificados, vistos)
+                  print(f"(vuelta en {time.time() - t_vuelta:.0f} s)")
                   if not args.loop or (args.duracion and time.time() - inicio + args.loop * 60 > args.duracion * 60):
                       break
                   time.sleep(args.loop * 60)
@@ -1423,6 +1454,8 @@ jobs:
 
           if __name__ == "__main__":
               main()
+              sys.stdout.flush()
+              os._exit(0)  # no esperar a lecturas lentas que sigan en curso: la siguiente tanda arranca antes
           PS5_SCRIPT_EOF
 
       - name: Aviso de prueba
@@ -1431,7 +1464,7 @@ jobs:
 
       - name: Buscar, verificar, revisar con IA y avisar
         if: ${{ !inputs.prueba }}
-        run: python buscar_ps5.py $PS5_ARGS ${{ inputs.sembrar && '--sembrar' || '' }}
+        run: python -u buscar_ps5.py $PS5_ARGS ${{ inputs.sembrar && '--sembrar' || '' }}
 
       - name: Guardar estado (anuncios vistos y apuntados al bot)
         if: always()
