@@ -431,7 +431,7 @@ jobs:
                           url=f"https://es.wallapop.com/item/{it.get('web_slug') or it.get('id')}",
                           ubicacion=ubicacion,
                           estado="segunda mano",
-                          envio="sí" if con_envio else "solo en mano",
+                          envio="📦 con envío" if con_envio else "🤝 solo en mano",
                       )
                   time.sleep(1.5)
 
@@ -1110,7 +1110,16 @@ jobs:
               if a.alertas:
                   lineas.append(" | ".join(a.alertas))
               lineas.append(f"✔️ Enlace comprobado {datetime.now(MADRID):%H:%M}: anuncio activo")
-              if a.estado.startswith("segunda mano") and "Garantía" not in a.estado:
+              if a.fuente == "Wallapop" and "con envío" in a.envio:
+                  lineas.append("👉 Si te encaja, pulsa «Comprar» con envío: lo reservas al momento y el pago va protegido.")
+                  lineas.append("🚫 Para que no te baneen: no mandes el mismo mensaje a muchos, ni teléfono, enlaces o Bizum en el chat.")
+              elif a.fuente == "Wallapop":
+                  lineas.append("👉 Solo en mano: un mensaje corto y propio (\"Hola, ¿sigue disponible? Puedo recogerla hoy\").")
+                  lineas.append("🤝 Queda en sitio público, comprueba que enciende y lee un juego antes de pagar. Sin señales por adelantado.")
+                  lineas.append("🚫 Para que no te baneen: no copies el mismo mensaje a muchos, ni teléfono ni enlaces en el chat.")
+              elif a.fuente == "Vinted":
+                  lineas.append("👉 Pulsa «Comprar»: pago y envío con la protección de Vinted. Nunca pagues fuera de la app.")
+              elif a.estado.startswith("segunda mano") and "Garantía" not in a.estado:
                   lineas.append("💡 Paga solo dentro de la plataforma (nunca Bizum ni transferencia).")
               return f"🎮 PS5 {a.modelo} · {a.precio:.0f} € · {a.fuente}", "\n".join(x for x in lineas if x)
 
