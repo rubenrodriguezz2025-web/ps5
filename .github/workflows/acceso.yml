@@ -1,0 +1,20 @@
+name: Prueba de acceso (temporal)
+on: {workflow_dispatch: {}}
+permissions: {contents: read}
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install -q curl_cffi requests
+      - run: |
+          python - <<'FIN'
+          import requests
+          from curl_cffi import requests as cr
+          u="https://searchapi.gw.milanuncios.com/v3/classifieds"
+          p={"text":"ps5","sort":"date","limit":30,"priceFrom":250,"priceTo":500}
+          for n,s in [("requests",requests.Session()),("chrome",cr.Session(impersonate="chrome")),("safari",cr.Session(impersonate="safari"))]:
+              try:
+                  r=s.get(u,params=p,headers={"Accept":"application/json"},timeout=20)
+                  print("MIL",n,r.status_code,len(r.json().get("ads",[])) if r.text.startswith("{") else r.text[:60])
+              except Exception as e: print("MIL",n,"ERR",type(e).__name__)
+          FIN
