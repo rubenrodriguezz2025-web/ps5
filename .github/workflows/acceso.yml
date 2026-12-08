@@ -1,0 +1,42 @@
+name: Prueba de acceso (temporal)
+on: {workflow_dispatch: {}}
+permissions: {contents: read}
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -q curl_cffi requests
+      - run: |
+          cat > a.py <<'FIN'
+          import sys
+          from curl_cffi import requests as cr
+          import requests as rq
+          U={
+           "vinted_home":"https://www.vinted.es/",
+           "vinted_api":"https://www.vinted.es/api/v2/catalog/items?search_text=ps5&price_from=250&price_to=500&order=newest_first&per_page=20",
+           "cex":"https://wss2.cex.es.webuy.io/v3/boxes?q=playstation+5+consola&firstRecord=1&count=5",
+           "ebay":"https://www.ebay.es/sch/i.html?_nkw=ps5+consola&_sop=10&LH_PrefLoc=1&_udlo=250&_udhi=500",
+           "milanuncios":"https://www.milanuncios.com/anuncios/?s=ps5&desde=250&hasta=500&orden=relevance",
+           "backmarket":"https://www.backmarket.es/es-es/search?q=ps5",
+           "pccomponentes":"https://www.pccomponentes.com/buscar/?query=ps5",
+           "mediamarkt":"https://www.mediamarkt.es/es/search.html?query=ps5",
+           "reddit":"https://www.reddit.com/r/spain/search.json?q=ps5&restrict_sr=1&sort=new",
+           "x_nitter":"https://nitter.net/search?q=ps5+chollo&f=tweets",
+          }
+          for imp in ["chrome","safari"]:
+              s=cr.Session(impersonate=imp)
+              for k,u in U.items():
+                  try:
+                      if k=="vinted_api": s.get(U["vinted_home"],timeout=20)
+                      r=s.get(u,timeout=20); t=r.text
+                      print(imp,k,r.status_code,len(t),("JSON" if t.lstrip()[:1] in "{[" else "html"),("captcha" if any(x in t.lower() for x in ["captcha","datadome","cf-chl","challenge"]) else ""))
+                  except Exception as e: print(imp,k,"ERR",type(e).__name__)
+          s=cr.Session(impersonate="chrome")
+          t=s.get("https://www.milanuncios.com/anuncios/?s=ps5&desde=250&hasta=500&orden=date",timeout=20).text
+          print("mil publishDate",t.count("publishDate"))
+          t=s.get("https://www.vinted.es/catalog?search_text=ps5&order=newest_first",timeout=20).text
+          print("vinted catalog ps5",t.count("ps5"),len(t))
+          FIN
+          python a.py
