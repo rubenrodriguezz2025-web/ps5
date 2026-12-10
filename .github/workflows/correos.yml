@@ -116,14 +116,17 @@ jobs:
           async function consultar(browser) {
             const page = await browser.newPage({ locale: 'es-ES' });
             let datos = null, pista = '';
+            const vistas = [];
             page.on('response', async r => {
+              if (r.url().includes('searchengines/')) vistas.push('respuesta ' + r.status());
               if (r.url().includes('searchengines/api/v1/envios')) { try { datos = JSON.parse(await r.text()); } catch {} }
             });
+            page.on('requestfailed', r => { if (r.url().includes('searchengines/')) vistas.push('sin conexión: ' + r.failure()?.errorText); });
             try {
               const resp = await page.goto('https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=' + CODIGO,
                 { waitUntil: 'domcontentloaded', timeout: 60000 });
               for (let i = 0; i < 30 && !datos; i++) await page.waitForTimeout(1000);
-              if (!datos) pista = ` (la página respondió ${resp?.status()}, título «${(await page.title()).slice(0, 60)}»)`;
+              if (!datos) pista = ` (la página respondió ${resp?.status()}, consulta de datos: ${vistas.join(', ') || 'no se llegó a hacer'})`;
             } finally { await page.close(); }
             const eventos = datos?.shipment?.[0]?.events;
             if (!eventos) throw new Error('Correos no devolvió eventos' + pista);
