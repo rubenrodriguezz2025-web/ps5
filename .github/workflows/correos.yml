@@ -1,0 +1,200 @@
+# Seguimiento de un envío de Correos → avisos por Telegram (mismo bot que el rastreador de PS5)
+# Consulta el localizador público de Correos cada 2 minutos, día y noche, y avisa en cuanto
+# aparece un movimiento nuevo. Al entregarse manda el aviso final y se desactiva solo.
+#
+# El código de envío no se escribe aquí porque el repo es público: se da una vez al lanzarlo a mano
+# (campo «codigo») y queda recordado en la caché privada de Actions, igual que los chats del bot.
+# Secretos: los mismos del rastreador (TELEGRAM_TOKEN, TELEGRAM_CHAT_ID).
+# Reciben los avisos quienes hayan escrito /start al bot y los chats fijos de TELEGRAM_CHAT_ID.
+name: Seguimiento Correos
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # reserva: cada ejecución vigila ~25 min y lanza la siguiente
+  workflow_dispatch:
+    inputs:
+      prueba:
+        description: "Mandar el estado actual como prueba, sin guardar nada"
+        type: boolean
+        default: false
+      codigo:
+        description: "Código de envío (solo la primera vez; luego se recuerda en la caché privada)"
+        type: string
+        default: ""
+      mapa:
+        description: "Enlace al mapa (opcional, solo la primera vez)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: write   # encadenar la siguiente ejecución y desactivarse al entregarse
+
+concurrency:
+  group: correos${{ inputs.prueba && '-prueba' || '' }}
+  cancel-in-progress: false
+
+jobs:
+  seguir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      CODIGO: ${{ inputs.codigo || vars.CORREOS_CODIGO }}
+      MAPA_URL: ${{ inputs.mapa || vars.CORREOS_MAPA_URL }}
+      CADA_SEG: "120"       # segundos entre consultas
+      DURACION_MIN: "25"    # minutos que vigila cada ejecución
+      PRUEBA: ${{ inputs.prueba && '1' || '' }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # Suscriptores del bot: los guarda el rastreador de PS5 en la caché de Actions (solo lectura aquí).
+      - name: Recuperar suscriptores del bot
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vistos_ps5.json
+            telegram_ps5.json
+          key: ps5-estado-solo-lectura-${{ github.run_id }}
+          restore-keys: ps5-estado-
+
+      - name: Recuperar movimientos ya avisados
+        uses: actions/cache/restore@v4
+        with:
+          path: correos_estado.json
+          key: correos-estado-${{ github.run_id }}
+          restore-keys: correos-estado-
+
+      - name: Instalar navegador
+        run: |
+          npm init -y >/dev/null
+          npm i --silent playwright@1.49.1
+          npx playwright install --with-deps chromium >/dev/null
+
+      - name: Preparar script
+        run: |
+          cat > seguir.mjs <<'CORREOS_SCRIPT_EOF'
+          // Lee el localizador PÚBLICO de Correos con un navegador, como lo vería una persona,
+          // y avisa por Telegram de cada movimiento nuevo. No imprime el código ni los chats.
+          import { chromium } from 'playwright';
+          import fs from 'node:fs';
+
+          const ESTADO = 'correos_estado.json';
+          const leerEstado = () => { try { return JSON.parse(fs.readFileSync(ESTADO, 'utf8')); } catch { return { vistos: [] }; } };
+          const guardado = leerEstado();
+          const CODIGO = (process.env.CODIGO || '').trim() || guardado.codigo || '';
+          const TOKEN = process.env.TELEGRAM_TOKEN;
+          const MAPA_URL = (process.env.MAPA_URL || '').trim() || guardado.mapa || '';
+          const CADA_SEG = Math.max(90, Number(process.env.CADA_SEG || 120));
+          const DURACION_MIN = Number(process.env.DURACION_MIN || 25);
+          const PRUEBA = !!process.env.PRUEBA;
+          const FASES = { 1: '📝 Prerregistrado', 2: '🚚 En camino', 3: '📬 En entrega', 4: '🏁 ENTREGADO' };
+          const limpio = t => String(t).replaceAll(CODIGO, '***');
+
+          if (!CODIGO) { console.error('Falta el código de envío: lánzalo una vez a mano rellenando «codigo».'); process.exit(1); }
+          if (!TOKEN) { console.error('Falta el secreto TELEGRAM_TOKEN.'); process.exit(1); }
+          const guardar = vistos => fs.writeFileSync(ESTADO, JSON.stringify({ codigo: CODIGO, mapa: MAPA_URL, vistos }));
+          if (!PRUEBA && (guardado.codigo !== CODIGO || (guardado.mapa || '') !== MAPA_URL)) guardar(guardado.codigo === CODIGO ? guardado.vistos : []);
+
+          function chats() {
+            const s = new Set();
+            try { for (const c of JSON.parse(fs.readFileSync('telegram_ps5.json', 'utf8')).suscriptores || []) s.add(Number(c)); } catch {}
+            for (const c of (process.env.TELEGRAM_CHAT_ID || '').split(',')) if (/^-?\d+$/.test(c.trim())) s.add(Number(c.trim()));
+            return [...s];
+          }
+          async function consultar(browser) {
+            const page = await browser.newPage({ locale: 'es-ES' });
+            let datos = null;
+            page.on('response', async r => {
+              if (r.url().includes('searchengines/api/v1/envios')) { try { datos = JSON.parse(await r.text()); } catch {} }
+            });
+            try {
+              await page.goto('https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=' + CODIGO,
+                { waitUntil: 'domcontentloaded', timeout: 60000 });
+              for (let i = 0; i < 30 && !datos; i++) await page.waitForTimeout(1000);
+            } finally { await page.close(); }
+            const eventos = datos?.shipment?.[0]?.events;
+            if (!eventos) throw new Error('Correos no devolvió eventos');
+            return eventos.map(e => ({
+              clave: `${e.eventDate} ${e.eventTime}`,
+              fecha: e.eventDate, hora: (e.eventTime || '').slice(0, 5), fase: Number(e.phase),
+              titulo: (e.summaryText || '').replace(/\.$/, ''), texto: e.extendedText || '', codired: e.codired || '',
+            }));
+          }
+
+          function mensaje(e, tipo) {
+            const cabecera = e.fase === 4 ? '🎮 MISIÓN SUPERADA: la PS5 está entregada'
+              : tipo === 'inicio' ? '🎮 Seguimiento de la PS5 activado'
+              : tipo === 'prueba' ? '🎮 Prueba del seguimiento de la PS5' : '🎮 Novedad en la PS5';
+            const cp = e.codired ? `\n📍 Oficina o centro de Correos ${e.codired} (CP ${e.codired.slice(0, 5)})` : '';
+            return `${cabecera}\n${FASES[e.fase] || 'Fase ' + e.fase} · ${e.titulo}\n${e.texto}${cp}\n🕒 ${e.fecha} ${e.hora}`
+              + (MAPA_URL ? `\n🗺 ${MAPA_URL}` : '');
+          }
+
+          async function enviar(texto) {
+            const destinos = chats();
+            if (!destinos.length) { console.log('Nadie apuntado al bot: escribe /start al bot o define TELEGRAM_CHAT_ID.'); return 0; }
+            const hora = Number(new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: 'numeric', hour12: false }).format(new Date()));
+            let ok = 0;
+            for (const chat_id of destinos) {
+              const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ chat_id, text: texto, disable_notification: hora < 8 }),
+              });
+              if (r.ok) ok++; else console.log('Telegram rechazó un envío:', r.status);
+            }
+            console.log(`Aviso enviado a ${ok} de ${destinos.length} chats.`);
+            return ok;
+          }
+
+          const browser = await chromium.launch();
+          const fin = Date.now() + DURACION_MIN * 60000;
+          let entregado = false;
+          try {
+            for (;;) {
+              try {
+                const eventos = await consultar(browser);
+                const ultimo = eventos[eventos.length - 1];
+                if (PRUEBA) { await enviar(mensaje(ultimo, 'prueba')); break; }
+                const estado = leerEstado();
+                const nuevos = eventos.filter(e => !estado.vistos.includes(e.clave));
+                let enviados = 1;
+                if (!estado.vistos.length) enviados = await enviar(mensaje(ultimo, 'inicio'));
+                else for (const e of nuevos) enviados = Math.min(enviados, await enviar(mensaje(e, 'novedad')));
+                // solo se da por avisado si llegó a alguien: si no, se reintenta en la siguiente vuelta
+                if (enviados > 0 || !nuevos.length) guardar(eventos.map(e => e.clave));
+                console.log(new Date().toISOString(), `fase ${ultimo.fase}, movimientos ${eventos.length}, nuevos ${nuevos.length}`);
+                entregado = eventos.some(e => e.fase >= 4) && enviados > 0;
+              } catch (err) { console.log(new Date().toISOString(), 'fallo:', limpio(err.message).split('\n')[0]); }
+              if (entregado || Date.now() + CADA_SEG * 1000 > fin) break;
+              await new Promise(r => setTimeout(r, CADA_SEG * 1000));
+            }
+          } finally { await browser.close(); }
+          if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `entregado=${entregado ? '1' : ''}\n`);
+          CORREOS_SCRIPT_EOF
+
+      - name: Vigilar el envío y avisar
+        id: vigilar
+        run: node seguir.mjs
+
+      - name: Guardar movimientos ya avisados
+        if: ${{ always() && !inputs.prueba && hashFiles('correos_estado.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: correos_estado.json
+          key: correos-estado-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Lanzar la siguiente
+        if: ${{ always() && !inputs.prueba && steps.vigilar.outputs.entregado != '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run correos.yml --ref main -R "$GITHUB_REPOSITORY" || true
+
+      - name: Entregado, desactivar el seguimiento
+        if: ${{ steps.vigilar.outputs.entregado == '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable correos.yml -R "$GITHUB_REPOSITORY" || true
