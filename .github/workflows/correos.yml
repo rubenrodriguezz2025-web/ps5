@@ -25,13 +25,17 @@ on:
         description: "Enlace al mapa (opcional, solo la primera vez)"
         type: string
         default: ""
+      aviso:
+        description: "Texto a mandar tal cual por el bot (lo usa el vigilante externo)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
   actions: write   # encadenar la siguiente ejecución y desactivarse al entregarse
 
 concurrency:
-  group: correos${{ inputs.prueba && '-prueba' || '' }}
+  group: correos${{ inputs.prueba && '-prueba' || '' }}${{ inputs.aviso != '' && '-aviso' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -41,8 +45,6 @@ jobs:
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      CODIGO: ${{ inputs.codigo || vars.CORREOS_CODIGO }}
-      MAPA_URL: ${{ inputs.mapa || vars.CORREOS_MAPA_URL }}
       CADA_SEG: "120"       # segundos entre consultas
       DURACION_MIN: "25"    # minutos que vigila cada ejecución
       PRUEBA: ${{ inputs.prueba && '1' || '' }}
@@ -69,6 +71,7 @@ jobs:
           restore-keys: correos-estado-
 
       - name: Instalar navegador
+        if: ${{ inputs.aviso == '' }}
         run: |
           npm init -y >/dev/null
           npm i --silent playwright@1.49.1
@@ -85,19 +88,24 @@ jobs:
           const ESTADO = 'correos_estado.json';
           const leerEstado = () => { try { return JSON.parse(fs.readFileSync(ESTADO, 'utf8')); } catch { return { vistos: [] }; } };
           const guardado = leerEstado();
-          const CODIGO = (process.env.CODIGO || '').trim() || guardado.codigo || '';
+          // lo que se escribe al lanzarlo a mano se lee del evento, no de variables de entorno, para que no salga en el registro
+          let dado = {};
+          try { dado = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')).inputs || {}; } catch {}
+          const CODIGO = (dado.codigo || '').trim() || guardado.codigo || '';
+          if (CODIGO) console.log('::add-mask::' + CODIGO);
           const TOKEN = process.env.TELEGRAM_TOKEN;
-          const MAPA_URL = (process.env.MAPA_URL || '').trim() || guardado.mapa || '';
+          const MAPA_URL = (dado.mapa || '').trim() || guardado.mapa || '';
+          const AVISO = (dado.aviso || '').trim();
           const CADA_SEG = Math.max(90, Number(process.env.CADA_SEG || 120));
           const DURACION_MIN = Number(process.env.DURACION_MIN || 25);
           const PRUEBA = !!process.env.PRUEBA;
           const FASES = { 1: '📝 Prerregistrado', 2: '🚚 En camino', 3: '📬 En entrega', 4: '🏁 ENTREGADO' };
           const limpio = t => String(t).replaceAll(CODIGO, '***');
 
-          if (!CODIGO) { console.error('Falta el código de envío: lánzalo una vez a mano rellenando «codigo».'); process.exit(1); }
+          if (!CODIGO && !AVISO) { console.error('Falta el código de envío: lánzalo una vez a mano rellenando «codigo».'); process.exit(1); }
           if (!TOKEN) { console.error('Falta el secreto TELEGRAM_TOKEN.'); process.exit(1); }
           const guardar = vistos => fs.writeFileSync(ESTADO, JSON.stringify({ codigo: CODIGO, mapa: MAPA_URL, vistos }));
-          if (!PRUEBA && (guardado.codigo !== CODIGO || (guardado.mapa || '') !== MAPA_URL)) guardar(guardado.codigo === CODIGO ? guardado.vistos : []);
+          if (!PRUEBA && !AVISO && (guardado.codigo !== CODIGO || (guardado.mapa || '') !== MAPA_URL)) guardar(guardado.codigo === CODIGO ? guardado.vistos : []);
 
           function chats() {
             const s = new Set();
@@ -107,17 +115,18 @@ jobs:
           }
           async function consultar(browser) {
             const page = await browser.newPage({ locale: 'es-ES' });
-            let datos = null;
+            let datos = null, pista = '';
             page.on('response', async r => {
               if (r.url().includes('searchengines/api/v1/envios')) { try { datos = JSON.parse(await r.text()); } catch {} }
             });
             try {
-              await page.goto('https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=' + CODIGO,
+              const resp = await page.goto('https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=' + CODIGO,
                 { waitUntil: 'domcontentloaded', timeout: 60000 });
               for (let i = 0; i < 30 && !datos; i++) await page.waitForTimeout(1000);
+              if (!datos) pista = ` (la página respondió ${resp?.status()}, título «${(await page.title()).slice(0, 60)}»)`;
             } finally { await page.close(); }
             const eventos = datos?.shipment?.[0]?.events;
-            if (!eventos) throw new Error('Correos no devolvió eventos');
+            if (!eventos) throw new Error('Correos no devolvió eventos' + pista);
             return eventos.map(e => ({
               clave: `${e.eventDate} ${e.eventTime}`,
               fecha: e.eventDate, hora: (e.eventTime || '').slice(0, 5), fase: Number(e.phase),
@@ -150,6 +159,7 @@ jobs:
             return ok;
           }
 
+          if (AVISO) { await enviar(AVISO); process.exit(0); }
           const browser = await chromium.launch();
           const fin = Date.now() + DURACION_MIN * 60000;
           let entregado = false;
@@ -168,7 +178,7 @@ jobs:
                 if (enviados > 0 || !nuevos.length) guardar(eventos.map(e => e.clave));
                 console.log(new Date().toISOString(), `fase ${ultimo.fase}, movimientos ${eventos.length}, nuevos ${nuevos.length}`);
                 entregado = eventos.some(e => e.fase >= 4) && enviados > 0;
-              } catch (err) { console.log(new Date().toISOString(), 'fallo:', limpio(err.message).split('\n')[0]); }
+              } catch (err) { console.log(new Date().toISOString(), 'fallo:', limpio(err.message).split('\n')[0]); if (PRUEBA) break; }
               if (entregado || Date.now() + CADA_SEG * 1000 > fin) break;
               await new Promise(r => setTimeout(r, CADA_SEG * 1000));
             }
@@ -181,14 +191,14 @@ jobs:
         run: node seguir.mjs
 
       - name: Guardar movimientos ya avisados
-        if: ${{ always() && !inputs.prueba && hashFiles('correos_estado.json') != '' }}
+        if: ${{ always() && !inputs.prueba && inputs.aviso == '' && hashFiles('correos_estado.json') != '' }}
         uses: actions/cache/save@v4
         with:
           path: correos_estado.json
           key: correos-estado-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Lanzar la siguiente
-        if: ${{ always() && !inputs.prueba && steps.vigilar.outputs.entregado != '1' }}
+        if: ${{ !cancelled() && !inputs.prueba && inputs.aviso == '' && steps.vigilar.outputs.entregado != '1' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run correos.yml --ref main -R "$GITHUB_REPOSITORY" || true
